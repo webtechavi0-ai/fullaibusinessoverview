@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node --test workflow.test.js sdlc.test.js"
+    "test": "node --test workflow.test.js sdlc.test.js",
+    "docker:build": "docker build -t fullai-backend .",
+    "docker:start": "docker run --rm --name fullai-backend --init --env-file .env -e PORT=3001 -e BACKEND_HOST=0.0.0.0 -e PROJECTS_DB_PATH=/app/data/projects.sqlite -p 127.0.0.1:3001:3001 -v fullai-backend-data:/app/data fullai-backend"
   },
   "keywords": [],
   "author": "",

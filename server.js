@@ -9,6 +9,7 @@ const providers = require("./providers")
 const { createWorkflow } = require("./workflow")
 
 const PORT = process.env.PORT || 3001
+const HOST = process.env.BACKEND_HOST || "127.0.0.1"
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"
 
 const ORIGINS = ["http://localhost:5173", "app://bundle"]
@@ -25,7 +26,7 @@ app.use((req, res, next) => {
 app.use(cors({ origin: ORIGINS }))
 app.use(express.json({ limit: "15mb" }))
 
-const db = new DatabaseSync(path.join(__dirname, "projects.sqlite"))
+const db = new DatabaseSync(process.env.PROJECTS_DB_PATH || path.join(__dirname, "projects.sqlite"))
 db.exec("CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE)")
 const insertProject = db.prepare("INSERT INTO projects (name, name_key) VALUES (?, ?) ON CONFLICT(name_key) DO NOTHING")
 for (const name of ["Mantra Uccharan", "UpDangal"]) {
@@ -189,11 +190,11 @@ app.post("/api/transcribe", async (req, res) => {
   }
 })
 
-// 127.0.0.1 only: other devices on the network cannot use your API key.
-const server = app.listen(PORT, "127.0.0.1", (error) => {
+// Local installs bind to loopback. Docker publishes the container port on host loopback.
+const server = app.listen(PORT, HOST, (error) => {
   if (error) throw error
   workflow.recoverInterrupted()
   lifecycle.recover()
-  console.log(`Backend on http://127.0.0.1:${PORT} (model: ${MODEL})`)
+  console.log(`Backend on http://${HOST}:${server.address().port} (model: ${MODEL})`)
 })
 attachLive(server, ORIGINS, workflow)
