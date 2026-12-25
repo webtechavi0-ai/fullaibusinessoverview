@@ -29,7 +29,7 @@ async function step(run, events, providers, runner, signal) {
   const all = type => events.filter(e => e.type === type).map(e => e.artifact)
   const emit = (state, type, artifact) => ({ state, type, artifact })
   const requirementId = "REQ-" + run.id
-  const brief = { requirementId, version, request: run.request, changes: all("CHANGE_REQUEST"), answers: all("ANSWERS") }
+  const brief = { requirementId, version, request: run.request, changes: all("CHANGE_REQUEST"), answers: all("ANSWERS"), delegatedQuestions: all("DEFAULTS_REQUESTED") }
   const plan = latest("PLAN"), research = latest("RESEARCH_REPORT"), spec = latest("APPROVED_SPEC")
   const impl = latest("IMPLEMENTATION"), qa = latest("QA_REPORT"), review = latest("CODE_REVIEW")
   async function ask(role, instruction, data) {
@@ -44,11 +44,13 @@ async function step(run, events, providers, runner, signal) {
   const questionFormat = 'For blocking unknowns return decision CLARIFICATION_REQUIRED with questions [{question,reason,interpretations}]. Never guess a business decision.'
   function clarify(items, review) { return emit("REQUIREMENT_CLARIFICATION", "QUESTIONS", { questions: questions(items, requirementId), review }) }
   switch (run.state) {
+    case "RESOLVING_CLARIFICATION":
     case "INTAKE": {
-      const product = await ask("product_owner", "Identify business problem, expected outcome, users, permissions, business rules, constraints, functional and nonfunctional requirements. " + questionFormat + " Otherwise return decision READY with problem,outcome,users,permissions,rules,constraints,functional,nonFunctional.", brief)
+      const product = await ask("product_owner", "Identify business problem, expected outcome, users, permissions, business rules, constraints, functional and nonfunctional requirements. " + questionFormat + " For delegatedQuestions the user requested that you choose reasonable defaults. Document each chosen default in assumptions for review. Ask again only for indispensable facts you cannot infer. Otherwise return decision READY with problem,outcome,users,permissions,rules,constraints,functional,nonFunctional.", brief)
       if (product.decision === "CLARIFICATION_REQUIRED") return clarify(product.questions)
       options(product.decision, ["READY"])
       requireFields(product, ["problem","outcome","users","permissions","rules","constraints","functional","nonFunctional"])
+      if (run.state === "RESOLVING_CLARIFICATION") requireFields(product, ["assumptions"])
       return emit("RESEARCHING", "PRODUCT_REQUIREMENTS", { ...product, requirementId, version })
     }
     case "RESEARCHING": {

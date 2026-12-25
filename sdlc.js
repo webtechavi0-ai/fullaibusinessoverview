@@ -5,7 +5,7 @@ const defaultRunner = require("./sdlcRunner")
 const log = require("./log")
 
 const roles = {
-  INTAKE:"product_owner", RESEARCHING:"research", PLANNING:"planner", PLAN_REVISION:"planner", PLAN_DEBUGGING:"plan_debugger",
+  INTAKE:"product_owner", RESOLVING_CLARIFICATION:"product_owner", RESEARCHING:"research", PLANNING:"planner", PLAN_REVISION:"planner", PLAN_DEBUGGING:"plan_debugger",
   REQUIREMENT_CLARIFICATION:"product_owner", WAITING_FOR_PRODUCT_OWNER:"product_owner", WAITING_FOR_USER_APPROVAL:"approval",
   DEVELOPMENT_READY:"developer", DEVELOPING:"developer", DEVELOPER_BLOCKED:"product_owner", QA_TESTING:"qa", QA_FAILED:"qa",
   FIXING_DEFECTS:"developer", CODE_REVIEW:"code_review", IMPLEMENTATION_APPROVAL:"approval", RELEASE_READY:"release",
@@ -15,6 +15,7 @@ const gates = { WAITING_FOR_USER_APPROVAL:"approvePlan", IMPLEMENTATION_APPROVAL
 const waiting = new Set([...Object.keys(gates), "REQUIREMENT_CLARIFICATION", "DEVELOPER_BLOCKED", "COMPLETED", "CANCELLED"])
 const terminal = new Set(["COMPLETED","CANCELLED"])
 const routes = {
+  REQUIREMENT_CLARIFICATION:["RESOLVING_CLARIFICATION"], RESOLVING_CLARIFICATION:["RESEARCHING","REQUIREMENT_CLARIFICATION"],
   INTAKE:["RESEARCHING","REQUIREMENT_CLARIFICATION"], RESEARCHING:["PLANNING"], PLANNING:["PLAN_DEBUGGING"], PLAN_REVISION:["PLAN_DEBUGGING"],
   PLAN_DEBUGGING:["REQUIREMENT_CLARIFICATION","PLAN_REVISION","WAITING_FOR_PRODUCT_OWNER"], WAITING_FOR_PRODUCT_OWNER:["WAITING_FOR_USER_APPROVAL","REQUIREMENT_CLARIFICATION"],
   WAITING_FOR_USER_APPROVAL:["DEVELOPMENT_READY"], DEVELOPMENT_READY:["DEVELOPING"], DEVELOPING:["QA_TESTING","DEVELOPER_BLOCKED"],
@@ -51,11 +52,27 @@ function createLifecycle(db, providers, runner = defaultRunner) {
   const rows = db.prepare("SELECT * FROM sdlc_events WHERE run=? ORDER BY revision")
   const insert = db.prepare("INSERT INTO sdlc_events VALUES(?,?,?,?,?,?,?,?,?)")
   function history(id) { return rows.all(id).map(e => ({...e, artifact: JSON.parse(e.artifact)})) }
-  function list(project) { return db.prepare("SELECT * FROM sdlc_runs WHERE project=? ORDER BY rowid DESC").all(project).map(r => ({...r,agent: roles[r.state] || "report", elapsed: progress.get(r.id) || 0})) }
-  function read(project,id) {
+  const latestQuestions = db.prepare("SELECT previous,artifact FROM sdlc_events WHERE run=? AND version=? AND type='QUESTIONS' ORDER BY revision DESC LIMIT 1")
+  function summary(run) {
+    const needsAnswers = ["REQUIREMENT_CLARIFICATION","DEVELOPER_BLOCKED"].includes(run.state)
+    const pending = needsAnswers && latestQuestions.get(run.id, run.version)
+    const questions = pending ? JSON.parse(pending.artifact).questions : []
+    const status = run.error ? "failed" : run.state === "COMPLETED" ? "done" : run.state === "CANCELLED" ? "cancelled" :
+      needsAnswers || Object.hasOwn(gates,run.state) ? "awaiting_input" : "running"
+    return { ...run, agent: roles[run.state] || "report", elapsed: progress.get(run.id)?.seconds || 0,
+      status, questions, requiredAction: run.error ? "retry" : needsAnswers ? "answer" : gates[run.state] || null,
+      canContinue: run.state === "REQUIREMENT_CLARIFICATION" && pending.previous !== "RESOLVING_CLARIFICATION" && !run.error }
+  }
+  function list(project) {
+    return db.prepare("SELECT * FROM sdlc_runs WHERE project=? ORDER BY rowid DESC").all(project).map(summary)
+  }
+  function statusFor(project,id) {
     const run = one.get(id,project)
     if (!run) throw problem("Software task not found in this project.",404)
-    return { ...run, events:history(id) }
+    return summary(run)
+  }
+  function read(project,id) {
+    return { ...statusFor(project,id), events:history(id) }
   }
   function tx(fn) {
     db.exec("BEGIN IMMEDIATE")
@@ -106,8 +123,9 @@ function createLifecycle(db, providers, runner = defaultRunner) {
         let actor = roles[r.state]
         const started = Date.now()
         const timer = setInterval(() => {
+          if (controller.signal.aborted) return
           const seconds = Math.floor((Date.now() - started) / 1000)
-          progress.set(id, seconds)
+          progress.set(id, {project, id, revision:r.revision, agent:actor, seconds})
           log("sdlc.working", { task:id, state:r.state, agent:actor, seconds })
         }, actor === "developer" ? 60000 : 30000)
         try {
@@ -155,6 +173,8 @@ function createLifecycle(db, providers, runner = defaultRunner) {
         proposed,reason,invalidatedVersion:r.version, releaseInFlight:r.state==="RELEASING" || r.state==="RELEASE_VERIFICATION"}, "user",r.version+1)
     } else if (action==="cancel") {
       record(r,"CANCELLED","CANCELLED",{reason:reason || "Cancelled by user", previousState:r.state},"user")
+    } else if (action==="continue" && r.canContinue) {
+      record(r,"RESOLVING_CLARIFICATION","DEFAULTS_REQUESTED",{questions:r.questions},"user",r.version+1)
     } else if (action==="answer" && ["REQUIREMENT_CLARIFICATION","DEVELOPER_BLOCKED"].includes(r.state)) {
       const pending = last("QUESTIONS").questions
       if (!pending.every(q => text(answers?.[q.questionId]))) throw problem("Answer each blocking question.",400)
@@ -184,6 +204,7 @@ function createLifecycle(db, providers, runner = defaultRunner) {
         record(r,"RELEASING","RELEASE_AUTHORIZATION",{...signed,release:last("RELEASE_PACKAGE").releaseVersion,target:last("RELEASE_PACKAGE").target},operator)
       }
     } else throw problem("Action unavailable for " + r.state)
+    progress.delete(id)
     active.get(id)?.abort()
     queueMicrotask(()=>drive(project,id))
     return read(project,id)
@@ -202,6 +223,9 @@ function createLifecycle(db, providers, runner = defaultRunner) {
       else queueMicrotask(()=>drive(r.project,r.id))
     }
   }
-  return {start,act,list,read,recover,bundle,onToolResult}
+  function progressFor(project) {
+    return [...progress.values()].filter(tick => tick.project === project)
+  }
+  return {start,act,list,read,statusFor,recover,bundle,onToolResult,progressFor}
 }
 module.exports = {createLifecycle}

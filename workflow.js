@@ -113,9 +113,15 @@ function createWorkflow(db, providers, lifecycle = createLifecycle(db, providers
     return [...rows.values()].sort((a, b) => a.id - b.id).map((row) => {
       const run = software.get(row.software_task)
       if (run) {
-        row.reply = "Software lifecycle · " + run.state + " · v" + run.version + " · " + run.agent + (run.error ? "\n"+run.error : "")
-        const awaiting = ["WAITING_FOR_USER_APPROVAL","REQUIREMENT_CLARIFICATION","DEVELOPER_BLOCKED","IMPLEMENTATION_APPROVAL","WAITING_FOR_RELEASE_APPROVAL"]
-        row.status = run.error ? "failed" : run.state === "COMPLETED" ? "done" : run.state === "CANCELLED" ? "cancelled" : awaiting.includes(run.state) ? "awaiting_input" : "running"
+        const {id, state, version, revision, agent, status, questions, requiredAction, canContinue, error} = run
+        row.lifecycle = {id, state, version, revision, agent, status, questions, requiredAction, canContinue, error}
+        row.status = status
+        if (error) row.reply = error
+        else if (questions.length) {
+          row.reply = questions.map(q=>q.question).join("\n") + "\nAnswer in Software lifecycle." +
+            (canContinue ? " Send “continue” to use suggested defaults." : "")
+        } else if (requiredAction) row.reply = "Review and approve this stage in Software lifecycle."
+        else row.reply = "Software lifecycle · " + state.toLowerCase().replaceAll("_"," ")
       }
       const root = row.parent && (rows.get(row.parent) || byId.get(row.parent))
       const domains = siteUrls(root?.prompt || row.prompt).map(hostOf)
@@ -348,12 +354,21 @@ Use an empty steps array for a direct answer. Use a search query when facts need
     }
   }
 
+  const latestChatWork = db.prepare("SELECT id,software_task FROM agent_work WHERE project=? AND agent=? AND chat_cleared=0 ORDER BY id DESC LIMIT 1")
   function start(project, agent, message, writerId, dispatchId) {
     if (typeof project !== "string" || project.length > 80 || typeof message !== "string" ||
         !message.trim() || message.length > 12000 || (agent !== "brain" && !Object.hasOwn(specialists, agent))) {
       throw new Error("Choose an agent and enter a message of up to 12,000 characters.")
     }
     const prompt = message.trim()
+    if (writerId === undefined && /^(?:please +)?(?:continue|resume)(?: +please)?[.!]?$/i.test(prompt)) {
+      const previous = latestChatWork.get(project, agent)
+      if (previous?.software_task) {
+        const run = lifecycle.statusFor(project, previous.software_task)
+        if (run.canContinue) lifecycle.act(project, run.id, {action:"continue", revision:run.revision})
+        return previous.id
+      }
+    }
     const pending = db.prepare("SELECT * FROM agent_work WHERE project=? AND agent='writer' AND status IN ('needs_brief','needs_approval') ORDER BY id").all(project)
     const candidates = pending.filter((row) => agent === "brain" ? row.parent && !byId.get(row.parent)?.chat_cleared : !row.chat_cleared)
     const replying = writerId !== undefined || agent === "writer" || (agent === "brain" && approves(prompt))

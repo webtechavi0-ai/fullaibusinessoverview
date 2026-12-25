@@ -91,7 +91,8 @@ app.get("/api/connections", (_req, res) => {
 
 app.get("/api/work", (req, res) => {
   if (typeof req.query.project !== "string") return res.status(400).json({ error: "Project is required." })
-  res.json({ work: workflow.rowsFor(req.query.project), updates: workflow.updatesFor(req.query.project) })
+  const project = req.query.project
+  res.json({ work: workflow.rowsFor(project), updates: workflow.updatesFor(project), stageProgress: lifecycle.progressFor(project) })
 })
 
 app.delete("/api/work", (req, res) => {

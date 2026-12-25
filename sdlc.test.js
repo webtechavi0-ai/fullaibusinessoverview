@@ -12,7 +12,7 @@ const plan = {...fieldObject("feature scope outOfScope functionalRequirements no
   impact:fieldObject("plan modules tests documentation security compatibility")}
 const questions = [{question:"Which roles can add?",reason:"Permission affects the API.",interpretations:["Admins","Everyone"]}]
 
-function fixture(t, overrides={}) {
+function fixture(t, overrides={}, viaChat=false) {
   const db = new DatabaseSync(":memory:")
   const calls = []
   const token = "local-test"
@@ -43,14 +43,16 @@ function fixture(t, overrides={}) {
     release:async(action,project,base,changes,id)=>({target:"fixture",releaseVersion:id,evidence:action+" verified locally"}),
     ...overrides.runner }
   const flow = createLifecycle(db,providers,tools)
-  const id = flow.start("A","Add arithmetic")
+  const chat = viaChat && createWorkflow(db,providers,flow)
+  const workId = chat && chat.start("A","developer","Add arithmetic")
+  const id = chat ? chat.rowsFor("A")[0].software_task : flow.start("A","Add arithmetic")
   const get = ()=>flow.read("A",id)
   const act = (action,props={},key=token)=>flow.act("A",id,{action,revision:get().revision,...props},key)
   const until = async state => {
     for (let i=0;i<200;i++){ const r=get(); if(r.error) assert.fail(r.error); if(r.state===state)return r; await delay(2) }
     assert.fail("Stage not reached: "+state+", now "+get().state)
   }
-  return {db,flow,providers,id,get,act,until,calls}
+  return {db,flow,providers,id,get,act,until,calls,chat,workId}
 }
 
 test("three human gates, independent QA and review, immutable artifacts and verified final report",async t=>{
@@ -93,6 +95,44 @@ test("clarifications and mid-development changes require a fresh version and inv
   assert.equal(revised.version,3)
   assert.ok(revised.events.some(e=>e.version===2 && e.type==="APPROVED_SPEC"))
   assert.equal(revised.events.some(e=>e.type==="IMPLEMENTATION"),false)
+})
+
+test("chat continuation resolves the original task's questions and still stops for plan approval",async t=>{
+  const f=fixture(t,{product_owner:input=>{
+    if (input.plan) return {decision:"CONFIRMED",rationale:"Defaults are documented for review"}
+    if (!input.delegatedQuestions.length) return {decision:"CLARIFICATION_REQUIRED",questions}
+    assert.equal(input.request,"Add arithmetic")
+    assert.equal(input.delegatedQuestions[0].questions[0].question,questions[0].question)
+    return {decision:"READY",assumptions:["Admins only, pending review"],...fieldObject("problem outcome users permissions rules constraints functional nonFunctional")}
+  }},true)
+  await f.until("REQUIREMENT_CLARIFICATION")
+  const pending=f.chat.rowsFor("A")[0].lifecycle
+  assert.equal(pending.status,"awaiting_input")
+  assert.equal(pending.questions[0].question,questions[0].question)
+  assert.equal(pending.canContinue,true)
+  assert.equal(f.chat.start("A","developer","continue"),f.workId)
+  assert.equal(f.get().state,"RESOLVING_CLARIFICATION")
+  assert.equal(f.chat.start("A","developer","continue"),f.workId)
+  const gate=await f.until("WAITING_FOR_USER_APPROVAL")
+  assert.equal(gate.version,2)
+  assert.equal(f.chat.start("A","developer","continue"),f.workId)
+  assert.equal(f.get().revision,gate.revision)
+  assert.equal(f.chat.rowsFor("A")[0].lifecycle.requiredAction,"approvePlan")
+  assert.equal(f.flow.list("A").length,1)
+  assert.equal(f.chat.rowsFor("A").length,1)
+  assert.deepEqual(gate.events.filter(e=>e.state==="INTAKE").map(e=>e.type),["PRODUCT_REQUEST"])
+})
+
+test("essential facts still require an answer after the user delegates defaults",async t=>{
+  const f=fixture(t,{product_owner:()=>({decision:"CLARIFICATION_REQUIRED",questions})},true)
+  await f.until("REQUIREMENT_CLARIFICATION")
+  f.chat.start("A","developer","continue")
+  const blocked=await f.until("REQUIREMENT_CLARIFICATION")
+  assert.equal(blocked.version,2)
+  assert.equal(blocked.canContinue,false)
+  assert.equal(blocked.requiredAction,"answer")
+  assert.equal(f.chat.start("A","developer","continue"),f.workId)
+  assert.equal(f.get().revision,blocked.revision)
 })
 
 test("QA cannot pass an unobserved criterion and fixes must be retested",async t=>{
@@ -160,7 +200,12 @@ test("an approved Developer reports at 60 seconds and cancelling discards its pe
   assert.equal(f.flow.list("A")[0].elapsed,0)
   t.mock.timers.tick(30000)
   assert.equal(f.flow.list("A")[0].elapsed,60)
+  assert.deepEqual(f.flow.progressFor("A"),[{id:f.id,project:"A",revision:f.get().revision,agent:"developer",seconds:60}])
+  assert.deepEqual(f.flow.progressFor("B"),[])
+  t.mock.timers.tick(60000)
+  assert.equal(f.flow.progressFor("A")[0].seconds,120)
   f.act("cancel")
+  assert.deepEqual(f.flow.progressFor("A"),[])
   complete({decision:"IMPLEMENTED",summary:"Late work",edits:[{path:"index.js",content:"stale"}]})
   await new Promise(setImmediate)
   const final=f.get()
