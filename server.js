@@ -49,7 +49,41 @@ app.post("/api/projects", (req, res) => {
   res.status(201).json({ name, projects: listProjects() })
 })
 
-const workflow = createWorkflow(db, providers)
+const lifecycle = require("./sdlc").createLifecycle(db, providers)
+const workflow = createWorkflow(db, providers, lifecycle)
+
+app.use("/api/sdlc", (req, res, next) => {
+  if (req.method !== "GET" && (!req.is("application/json") || (req.headers.origin && !ORIGINS.includes(req.headers.origin)))) {
+    return res.status(403).json({ error: "Use the local dashboard for lifecycle actions." })
+  }
+  res.set("Cache-Control", "no-store")
+  next()
+})
+app.get("/api/sdlc", (req,res) => res.json({ runs: lifecycle.list(String(req.query.project ?? "")) }))
+app.get("/api/sdlc/:id", (req,res,next) => {
+  try { res.json(lifecycle.read(String(req.query.project ?? ""),req.params.id)) } catch (e) { next(e) }
+})
+app.get("/api/sdlc/:id/candidates/:revision", async (req,res,next) => {
+  const controller = new AbortController()
+  res.on("close",()=>controller.abort())
+  try {
+    const item = await lifecycle.bundle(String(req.query.project ?? ""),req.params.id,Number(req.params.revision),controller.signal)
+    res.download(item.file,"candidate-"+req.params.id+"-r"+req.params.revision+".tar.gz",err=>{
+      void item.cleanup().catch(e=>log("sdlc.cleanup",{error:e.message}))
+      if (err && !res.destroyed) next(err)
+    })
+  } catch(e) { next(e) }
+})
+app.post("/api/sdlc", (req,res,next) => {
+  try { res.status(201).json({id:lifecycle.start(req.body.project,req.body.request,req.body.dispatchId)}) } catch (e) { next(e) }
+})
+app.post("/api/sdlc/:id", (req,res,next) => {
+  try { res.json(lifecycle.act(req.body.project,req.params.id,req.body,req.get("X-SDLC-Approval"))) } catch (e) { next(e) }
+})
+app.use("/api/sdlc", (e,req,res,next) => {
+  if (res.headersSent) return next(e)
+  res.status(e.status || 500).json({error:e.message})
+})
 
 app.get("/api/connections", (_req, res) => {
   res.set("Cache-Control", "no-store").json(providers.connections())
@@ -73,9 +107,9 @@ app.delete("/api/work", (req, res) => {
 })
 
 app.post("/api/work", (req, res) => {
-  const { project, agent, message, writerId } = req.body || {}
+  const { project, agent, message, writerId, dispatchId } = req.body || {}
   try {
-    const id = workflow.start(project, agent, message, writerId)
+    const id = workflow.start(project, agent, message, writerId, dispatchId)
     res.status(202).json({ id })
   } catch (error) {
     res.status(400).json({ error: error.message })
@@ -158,6 +192,7 @@ app.post("/api/transcribe", async (req, res) => {
 const server = app.listen(PORT, "127.0.0.1", (error) => {
   if (error) throw error
   workflow.recoverInterrupted()
+  lifecycle.recover()
   console.log(`Backend on http://127.0.0.1:${PORT} (model: ${MODEL})`)
 })
 attachLive(server, ORIGINS, workflow)

@@ -1,4 +1,5 @@
 const log = require("./log")
+const { createLifecycle } = require("./sdlc")
 const { EventEmitter } = require("node:events")
 const { writerTurn, waiting, approves } = require("./writer")
 const { siteUrls, hostOf, matchesSites } = require("./sourceScope")
@@ -17,9 +18,6 @@ const rules = "Speak naturally in the user's language, matching their tone. Answ
 
 // Only the Writer pauses for the client. Everything else runs straight through.
 const proceed = "Do not ask for permission or confirmation, and do not end by asking whether to continue. Make sensible assumptions, state them briefly and finish the task."
-
-// The dashboard renders HTML code blocks as a live preview.
-const previewable = " When the work is something visual, also give one complete self-contained page in a ```html code block with inline CSS and JavaScript, so it can be previewed."
 
 function readPlan(text) {
   // Accept a JSON object wrapped in a Markdown fence or a short explanation.
@@ -57,7 +55,8 @@ function orderWritingSteps(steps, prompt) {
   return ordered
 }
 
-function createWorkflow(db, { complete, search, directChat }) {
+function createWorkflow(db, providers, lifecycle = createLifecycle(db, providers)) {
+  const { complete, search, directChat } = providers
   db.exec(`
     CREATE TABLE IF NOT EXISTS agent_work (
       id INTEGER PRIMARY KEY, project TEXT NOT NULL, parent INTEGER, agent TEXT NOT NULL,
@@ -83,7 +82,10 @@ function createWorkflow(db, { complete, search, directChat }) {
   if (!db.prepare("PRAGMA table_info(work_updates)").all().some((column) => column.name === "spoken")) {
     db.exec("ALTER TABLE work_updates ADD COLUMN spoken TEXT NOT NULL DEFAULT ''")
   }
-  const writerEvents = new EventEmitter()
+  if (!db.prepare("PRAGMA table_info(agent_work)").all().some(column=>column.name==="software_task")) {
+    db.exec("ALTER TABLE agent_work ADD COLUMN software_task TEXT")
+  }
+  const workEvents = new EventEmitter()
   const recordUpdate = db.prepare("INSERT INTO work_updates(step,kind,seconds,spoken) VALUES(?,?,?,?)")
   const listUpdates = db.prepare(`
     SELECT u.id,u.step,u.kind,u.seconds,u.spoken,w.agent,w.prompt AS task FROM work_updates u
@@ -107,7 +109,14 @@ function createWorkflow(db, { complete, search, directChat }) {
         for (const step of children.all(row.id)) rows.set(step.id, step)
       }
     }
+    const software = new Map(lifecycle.list(project).map(r=>[r.id,r]))
     return [...rows.values()].sort((a, b) => a.id - b.id).map((row) => {
+      const run = software.get(row.software_task)
+      if (run) {
+        row.reply = "Software lifecycle · " + run.state + " · v" + run.version + " · " + run.agent + (run.error ? "\n"+run.error : "")
+        const awaiting = ["WAITING_FOR_USER_APPROVAL","REQUIREMENT_CLARIFICATION","DEVELOPER_BLOCKED","IMPLEMENTATION_APPROVAL","WAITING_FOR_RELEASE_APPROVAL"]
+        row.status = run.error ? "failed" : run.state === "COMPLETED" ? "done" : run.state === "CANCELLED" ? "cancelled" : awaiting.includes(run.state) ? "awaiting_input" : "running"
+      }
       const root = row.parent && (rows.get(row.parent) || byId.get(row.parent))
       const domains = siteUrls(root?.prompt || row.prompt).map(hostOf)
       return { ...row, writer_turns: JSON.parse(row.writer_turns), sources: JSON.parse(row.sources).filter((source) => matchesSites(source.url, domains)) }
@@ -117,8 +126,9 @@ function createWorkflow(db, { complete, search, directChat }) {
   const brainSteps = db.prepare("SELECT id,agent,status,CASE WHEN status='failed' THEN reply END AS error FROM agent_work WHERE project=? AND parent=? AND chat_cleared=0 ORDER BY id")
   function assistantContext(project) {
     const brain = latestBrain.get(project)
-    const mainBrain = brain ? { ...brain, steps: brainSteps.all(project, brain.id) } : null
-    return { mainBrain, projectHistory: context(project).filter(row => row.id !== brain?.id) }
+    const linked = brain && rowsFor(project).find(row=>row.id===brain.id && row.software_task)
+    const mainBrain = brain ? { ...brain, ...(linked ? {status:linked.status,reply:linked.reply} : {}), steps: brainSteps.all(project, brain.id) } : null
+    return { mainBrain, softwareTasks: lifecycle.list(project).slice(0, 8), projectHistory: context(project).filter(row => row.id !== brain?.id) }
   }
   function context(project) {
     return rowsFor(project).filter((row) => !row.chat_cleared).slice(-30).map(({ id, parent, agent, prompt, status, reply }) =>
@@ -133,7 +143,20 @@ function createWorkflow(db, { complete, search, directChat }) {
   function setStatus(status, reply, id) {
     const result = update.run(status, reply, id)
     if (result.changes) log("work.status", { id, status, reply })
+    if (result.changes && ["done", "failed", "partial"].includes(status)) {
+      const row = byId.get(id)
+      const parent = row.parent && byId.get(row.parent)
+      if (!row.chat_cleared && !parent?.chat_cleared && !row.software_task && (row.parent || row.agent === "brain")) {
+        workEvents.emit("result:" + row.project, { id, parent:row.parent, agent:row.agent, status, result:reply.slice(0,600) })
+      }
+    }
     return result
+  }
+
+  function handoff(row) {
+    const task = lifecycle.start(row.project, row.prompt, row.dispatchId)
+    db.prepare("UPDATE agent_work SET software_task=? WHERE id=?").run(task,row.id)
+    setStatus("done", "Software task " + task + " opened. Follow the current stage, questions and approvals in Software lifecycle.", row.id)
   }
 
   async function worker(row, urls, signal, followup) {
@@ -159,6 +182,17 @@ function createWorkflow(db, { complete, search, directChat }) {
     }
     signal.addEventListener("abort", stopProgress, { once: true })
     try {
+      if (agent === "developer") {
+        // A conversational reply can come from the coordinator. Only a sealed SDLC task calls Developer.
+        if (!row.parent && directChat) {
+          const decision = await directChat("brain", "Answer casual questions addressed to Developer. Return action work for any request to build, write code or change software. Never provide implementation or code here.", {
+            project, message:prompt, projectHistory:context(project).slice(-8),
+          }, signal)
+          signal.throwIfAborted()
+          if (decision.action === "reply" && !decision.text.includes("```")) return setStatus("done",decision.text,id)
+        }
+        return handoff(row)
+      }
       const history = thread.all(project, agent, id).reverse().map(({ prompt, reply, status }) =>
         ({ prompt: prompt.slice(0, 1000), reply: reply.slice(0, 2500), status }))
       if (!row.parent && !followup && directChat) {
@@ -167,6 +201,7 @@ function createWorkflow(db, { complete, search, directChat }) {
           project, message: prompt, thread: history, projectHistory: context(project).filter((entry) => entry.id !== id).slice(-8),
         }, signal)
         signal.throwIfAborted()
+        if (decision.action === "software") return handoff(row)
         if (decision.action === "reply") {
           setStatus("done", decision.text, id)
           return
@@ -213,7 +248,7 @@ function createWorkflow(db, { complete, search, directChat }) {
         if (agent === "writer") return writerTurn(complete, rules, {
           ...data, conversation: JSON.parse(row.writer_turns), request: row.parent ? byId.get(row.parent)?.prompt : prompt,
         }, signal, followup ? row : undefined, followup)
-        return { status: "done", reply: await complete(agent, specialists[agent] + " " + rules + " " + proceed + (agent === "developer" || agent === "designer" ? previewable : ""), data, { signal }) }
+        return { status: "done", reply: await complete(agent, specialists[agent] + " " + rules + " " + proceed + " Refer software implementation to the Software lifecycle. Provide design descriptions only before specification approval.", data, { signal }) }
       }
       let result
       try {
@@ -229,7 +264,7 @@ function createWorkflow(db, { complete, search, directChat }) {
       setStatus(result.status, result.reply, id)
       const spoken = waiting(result.status) ? result.reply : ""
       announce(result.status, spoken)
-      if (spoken) writerEvents.emit("writer:" + project, { id, status: result.status, reply: spoken })
+      if (spoken) workEvents.emit("writer:" + project, { id, status: result.status, reply: spoken })
     } catch (error) {
       if (!signal.aborted) {
         setStatus("failed", error.message, id)
@@ -245,14 +280,14 @@ function createWorkflow(db, { complete, search, directChat }) {
     const { id, project, prompt } = row
     try {
       const instruction = `You are Main Brain, the user's point of contact. ${rules}
-For conversation, clarification or progress questions, answer directly using projectHistory, including running tasks.
+For software development requests (building or changing a site, app, code or feature) return {"software":true,"reply":"Starting software intake","steps":[]}. Software development always uses the approval-gated lifecycle. Never implement code in chat. For conversation or status questions answer using projectHistory and softwareTasks.
 For site estimates, defer the estimate until research is complete. Give the user a short plan in their language and write assignments in that language.
 For writing requests, schedule the Researcher immediately before the Writer. Use web search when external facts are needed; otherwise have Researcher analyze the supplied brief. Assign the Writer to prepare a proposal and collect any essential requirements. The workflow pauses until the user responds. Never treat your own assignment as client approval.
 Later steps start automatically, so never ask the user to say ok before the next step. Only the Writer asks the user. Assign the approval specialist only when the user asks for an approval pack.
 For a new deliverable, delegate only the necessary work in at most six steps. Steps run in order and later agents receive earlier results.
 Return only JSON: {"reply":"answer or short plan","steps":[{"agent":"specialist id","task":"specific assignment","query":"optional Tavily search query"}]}.
 Use an empty steps array for a direct answer. Use a search query when facts need web verification. Available specialists: ${JSON.stringify(specialists)}.`
-      const input = { project, message: prompt, projectHistory: context(project) }
+      const input = { project, message: prompt, projectHistory: context(project), softwareTasks: lifecycle.list(project).slice(0, 6) }
       const raw = await complete("brain", instruction, input, { json: true, signal })
       signal.throwIfAborted()
       let plan = readPlan(raw)
@@ -265,6 +300,7 @@ Use an empty steps array for a direct answer. Use a search query when facts need
         if (!plan) log("plan.invalid", { id, attempt: 2, response: corrected })
       }
       if (!plan) throw new Error("Main Brain could not prepare a valid plan after two attempts. No tasks were assigned.")
+      if (plan.software === true || plan.steps.some(step => step.agent === "developer")) return handoff(row)
       if (!plan.steps.length) return setStatus("done", plan.reply, id)
       setStatus("running", plan.reply, id)
       for (const step of orderWritingSteps(plan.steps, prompt)) add(project, id, step.agent, step.task.slice(0, 8000), "queued", step.query?.trim().slice(0, 400))
@@ -312,7 +348,7 @@ Use an empty steps array for a direct answer. Use a search query when facts need
     }
   }
 
-  function start(project, agent, message, writerId) {
+  function start(project, agent, message, writerId, dispatchId) {
     if (typeof project !== "string" || project.length > 80 || typeof message !== "string" ||
         !message.trim() || message.length > 12000 || (agent !== "brain" && !Object.hasOwn(specialists, agent))) {
       throw new Error("Choose an agent and enter a message of up to 12,000 characters.")
@@ -327,6 +363,7 @@ Use an empty steps array for a direct answer. Use a search query when facts need
     if (writerId !== undefined && !prior) throw new Error("This brief is no longer waiting for a reply.")
     const id = prior ? prior.id : add(project, null, agent, prompt, "running", agent === "research" ? prompt.slice(0, 400) : "")
     const row = prior || byId.get(id)
+    row.dispatchId = dispatchId
     if (prior) {
       const turns = [...JSON.parse(prior.writer_turns), { role: "agent", text: prior.reply }, { role: "user", text: prompt }]
       db.prepare("UPDATE agent_work SET writer_turns=?, status='running', reply='' WHERE id=?").run(JSON.stringify(turns), id)
@@ -360,14 +397,23 @@ Use an empty steps array for a direct answer. Use a search query when facts need
       return
     }
     for (const [controller, owner] of running) if (owner === project) controller.abort()
+    for (const run of lifecycle.list(project)) {
+      if (!["COMPLETED","CANCELLED"].includes(run.state)) lifecycle.act(project,run.id,{action:"cancel",revision:run.revision,reason:"Project chats cleared"})
+    }
     db.prepare("DELETE FROM agent_work WHERE project=?").run(project)
+  }
+  function onToolResult(project, listener) {
+    const channel = "result:" + project
+    workEvents.on(channel, listener)
+    const offLifecycle = lifecycle.onToolResult(project, listener)
+    return () => { workEvents.off(channel, listener); offLifecycle() }
   }
   function onWriterPrompt(project, listener) {
     const channel = "writer:" + project
-    writerEvents.on(channel, listener)
-    return () => writerEvents.off(channel, listener)
+    workEvents.on(channel, listener)
+    return () => workEvents.off(channel, listener)
   }
-  return { start, rowsFor, onWriterPrompt, updatesFor: (project) => listUpdates.all(project).reverse(), context, assistantContext, recoverInterrupted, clear }
+  return { start, rowsFor, softwareTasks:lifecycle.list, onWriterPrompt, onToolResult, updatesFor: (project) => listUpdates.all(project).reverse(), context, assistantContext, recoverInterrupted, clear }
 }
 
 module.exports = { createWorkflow }
