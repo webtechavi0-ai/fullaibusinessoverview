@@ -39,3 +39,9 @@ A task without runner configuration can collect requirements and produce a revie
 ## History and changes
 
 The project selector scopes tasks and artifacts. Each transition records the state, actor, timestamp, version and trigger in SQLite. A change request invalidates the current gate decisions for subsequent work and retains earlier artifacts. An answer to a blocking question also opens a new version. The request, research, plan, code changes, QA results, reviews, approvals, rollout and verification form the final report. Clearing all project chats cancels active software tasks and retains their audit trails.
+
+## Chat, coding and verified fixes
+
+Set `CHAT_ROUTING=hybrid` in the backend environment. Text conversation and coordination use the installed `OLLAMA_MODEL`. Approved implementation, defect repairs, QA and code review use Gemini with `CODING_MODEL` (default `gemini-3.8-flash`) and `GEMINI_API_KEY`. Live audio uses its existing Gemini Live configuration. Connections shows the effective text model per role.
+
+The backend creates `projects-mistakes.sqlite` beside `projects.sqlite` (including in the Docker data volume). With a custom database filename it uses the same stem plus `-mistakes.sqlite`. For a corrected implementation, a passing QA run and approved code review together record one entry per task version. Entries contain the observed problems, correction summary, regression checks and test suites. The developer receives the six latest entries from the current project when implementing or fixing code. To inspect the journal locally, run `sqlite3 -readonly projects-mistakes.sqlite 'SELECT project, recorded_at, lesson FROM fixes ORDER BY recorded_at DESC LIMIT 6'`.

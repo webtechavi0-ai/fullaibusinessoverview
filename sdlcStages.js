@@ -22,7 +22,7 @@ function questions(items, req) {
     return { ...item, questionId: "Q-" + randomUUID(), requirementId: req }
   })
 }
-async function step(run, events, providers, runner, signal) {
+async function step(run, events, providers, runner, signal, memory) {
   const version = run.version
   const current = events.filter(e => e.version === version)
   const latest = type => current.findLast(e => e.type === type)?.artifact
@@ -132,7 +132,7 @@ async function step(run, events, providers, runner, signal) {
     case "FIXING_DEFECTS":
     case "DEVELOPING": {
       if (!spec || spec.version !== version) throw Error("Development requires the current approved version.")
-      const result = await ask("developer", "Implement only the approved files and tests. Return decision IMPLEMENTED, summary and edits [{path,content}] containing complete file text (null means delete). " + questionFormat, { approved: spec, previous: impl?.changes, defects: latest("DEFECTS") })
+      const result = await ask("developer", "Implement only the approved files and tests. Use relevant verifiedFixes as historical examples for regression checks, subject to the current approved specification. When correcting defects, describe the actual correction in the summary. Return decision IMPLEMENTED, summary and edits [{path,content}] containing complete file text (null means delete). " + questionFormat, { approved: spec, previous: impl?.changes, defects: latest("DEFECTS"), verifiedFixes: memory.recent(run.project) })
       if (result.decision === "CLARIFICATION_REQUIRED") return emit("DEVELOPER_BLOCKED","QUESTIONS",{questions:questions(result.questions,requirementId)})
       options(result.decision, ["IMPLEMENTED"]); requireFields(result, ["summary"])
       const changes = runner.candidate(spec.baseline, spec.plan.files, result.edits, impl?.changes)

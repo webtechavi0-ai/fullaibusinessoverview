@@ -17,3 +17,5 @@ module.exports = function log(event, fields = {}) {
   if (fields.error || fields.status === "failed" || fields.status >= 400) console.error(line)
   else console.info(line)
 }
+
+module.exports.redact = redact

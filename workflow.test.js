@@ -392,6 +392,22 @@ test("a direct question can select web research from the Planner box", async () 
   assert.equal(row.sources.length, 1)
 })
 
+test("hybrid chat uses Ollama and coding, QA and review use the coding model", async t => {
+  const saved = process.env
+  process.env = {CHAT_ROUTING:"hybrid", OLLAMA_MODEL:"local", GEMINI_API_KEY:"test", CODING_MODEL:"coding-test"}
+  t.after(() => {process.env = saved})
+  const models=[]
+  t.mock.method(globalThis,"fetch",async(url,options)=>{
+    models.push([new URL(url).hostname,JSON.parse(options.body).model])
+    return Response.json({choices:[{message:{content:'{"action":"reply","text":"Hello"}'}}]})
+  })
+  await providers.directChat("developer","Developer",{message:"Hi"})
+  for (const agent of ["brain","assistant","developer","qa","code_review"]) await providers.complete(agent,"Work",{})
+  assert.deepEqual(models.slice(0,3),Array(3).fill(["127.0.0.1","local"]))
+  assert.deepEqual(models.slice(3),Array(3).fill(["generativelanguage.googleapis.com","coding-test"]))
+  assert.equal(providers.connections().routeModels.developer,"coding-test")
+})
+
 test("shared routing uses the Main Brain provider across all text roles", () => {
   const saved = process.env.CHAT_ROUTING
   try {

@@ -1,3 +1,4 @@
+const { createMistakeMemory } = require("./mistakeMemory")
 const { randomUUID, timingSafeEqual, createHash } = require("node:crypto")
 const { EventEmitter } = require("node:events")
 const { step, text, ArtifactError } = require("./sdlcStages")
@@ -40,6 +41,7 @@ function createLifecycle(db, providers, runner = defaultRunner) {
     PRIMARY KEY(run,revision));
     CREATE TRIGGER IF NOT EXISTS immutable_sdlc_update BEFORE UPDATE ON sdlc_events BEGIN SELECT RAISE(ABORT,'Immutable SDLC artifact'); END;
     CREATE TRIGGER IF NOT EXISTS immutable_sdlc_delete BEFORE DELETE ON sdlc_events BEGIN SELECT RAISE(ABORT,'Immutable SDLC artifact'); END;`)
+  const memory = createMistakeMemory(db)
   const notifications = new EventEmitter()
   const milestones = new Set(["PRODUCT_REQUIREMENTS","RESEARCH_REPORT","PLAN","PLAN_DEBUG","PRODUCT_REVIEW","IMPLEMENTATION","QA_REPORT","CODE_REVIEW","RELEASE_PACKAGE","DEPLOYMENT","HEALTH_VERIFIED","FINAL_REPORT"])
   function onToolResult(project, listener) {
@@ -102,6 +104,9 @@ function createLifecycle(db, providers, runner = defaultRunner) {
       const result = db.prepare("UPDATE sdlc_runs SET state=?,version=?,revision=?,error=? WHERE id=? AND revision=?").run(state,version,revision,error,r.id,r.revision)
       if (!result.changes) throw problem("This task changed. Refresh and review the current version.")
       insert.run(r.id,revision,version,r.state,state,actor,type,new Date().toISOString(),JSON.stringify(artifact))
+      if (type === "CODE_REVIEW" && state === "IMPLEMENTATION_APPROVAL" && artifact.decision === "APPROVED") {
+        memory.remember(r, history(r.id), revision)
+      }
     })
     if (milestones.has(type)) {
       notifications.emit("project:" + r.project, {
@@ -143,7 +148,7 @@ function createLifecycle(db, providers, runner = defaultRunner) {
           }
           const attempts = events.filter(e=>e.version===r.version && e.revision > (events.findLast(e=>e.type==="RETRY")?.revision || 0) && e.type==="IMPLEMENTATION")
           if (r.state==="FIXING_DEFECTS" && attempts.length >= 3) throw Error("Three candidates need fixes. Inspect QA and code review before retrying or changing the requirement.")
-          const next = await step(r,events,providers,runner,controller.signal)
+          const next = await step(r,events,providers,runner,controller.signal,memory)
           controller.signal.throwIfAborted()
           record(r,next.state,next.type,next.artifact,actor)
         } catch(e) {

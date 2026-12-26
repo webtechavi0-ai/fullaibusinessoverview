@@ -13,7 +13,7 @@ const plan = {...fieldObject("feature scope outOfScope functionalRequirements no
 const questions = [{question:"Which roles can add?",reason:"Permission affects the API.",interpretations:["Admins","Everyone"]}]
 
 function fixture(t, overrides={}, viaChat=false) {
-  const db = new DatabaseSync(":memory:")
+  const db = new DatabaseSync(overrides.dbFile || ":memory:")
   const calls = []
   const token = "local-test"
   const prior = process.env.SDLC_APPROVAL_TOKEN
@@ -144,6 +144,38 @@ test("QA cannot pass an unobserved criterion and fixes must be retested",async t
   assert.deepEqual(reports.map(e=>e.artifact.status),["FAIL","PASS"])
   assert.match(r.events.find(e=>e.type==="DEFECTS").artifact[0].id,/^DEF-/)
   assert.throws(()=>runner.candidate({files:[]},["index.js"],[{path:"../bad",content:"x"}]),/path/)
+})
+
+test("verified fixes persist on disk and guide later coding in the same project",async t=>{
+  const fs = require("node:fs")
+  const path = require("node:path")
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(),"verified-fix-"))
+  const dbFile = path.join(dir,"projects.sqlite")
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+  let attempt=0
+  const f=fixture(t,{dbFile,developer:input=>({
+    decision:"IMPLEMENTED", summary: input.defects ? "Add both operands" : "Initial implementation",
+    edits:[{path:"index.js",content:input.defects ? "export const add=(a,b)=>a+b" : "export const add=(a,b)=>a"}]
+  }),runner:{tests:async()=>[{suite:"unit",status:++attempt===1?"FAIL":"PASS",output:attempt===1?"Wrong sum":"1 + 1 = 2"}]}})
+  await f.until("WAITING_FOR_USER_APPROVAL")
+  f.act("approvePlan")
+  await f.until("IMPLEMENTATION_APPROVAL")
+  assert.equal(f.calls.find(c=>c.role==="developer").input.verifiedFixes.length,0)
+  assert.equal(f.calls.filter(c=>c.role==="developer")[1].input.verifiedFixes.length,0)
+  f.db.close()
+  assert.ok(fs.existsSync(path.join(dir,"projects-mistakes.sqlite")))
+  const next=fixture(t,{dbFile})
+  await next.until("WAITING_FOR_USER_APPROVAL")
+  next.act("approvePlan")
+  await next.until("IMPLEMENTATION_APPROVAL")
+  const lessons=next.calls.find(c=>c.role==="developer").input.verifiedFixes
+  assert.equal(lessons.length,1)
+  assert.equal(lessons[0].correction,"Add both operands")
+  assert.deepEqual(lessons[0].suites,["unit"])
+  const memory=require("./mistakeMemory").createMistakeMemory(next.db)
+  assert.deepEqual(memory.recent("B"),[])
+  assert.equal(memory.recent("A").length,1)
+  next.db.close()
 })
 
 test("direct Developer and Main Brain software delegation enter intake before any coding",async()=>{
